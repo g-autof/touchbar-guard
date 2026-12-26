@@ -51,7 +51,7 @@
 #include <string.h>
 #include <time.h>
 
-#define DAEMON_VERSION "1.1.0"
+#define DAEMON_VERSION "1.2.0"
 #define TARGET_PROCESS "ControlStrip"
 #define DFR_SERVER_PROCESS "TouchBarServer"
 
@@ -68,6 +68,7 @@
 static volatile sig_atomic_t g_is_blocked = 0;
 static io_connect_t g_power_port = 0;
 static os_log_t g_logger = NULL;
+static time_t g_last_recycle_time = 0;
 
 // Format current timestamp into buffer [YYYY-MM-DD HH:MM:SS]
 static void get_iso_timestamp(char *buf, size_t max_len) {
@@ -292,27 +293,96 @@ static void check_process_status(const char *target_name) {
     free(pids);
 }
 
-// Terminate TouchBarServer (SIGKILL) so launchd immediately respawns it with a clean
-// HMD drawable queue, clearing any leaked IOMemoryDescriptor references before overflow.
-static void recycle_touchbar_server(const char *reason) {
-    int count = send_signal_to_process(DFR_SERVER_PROCESS, SIGKILL);
-    if (count > 0) {
-        log_message("Recycled %s (instances: %d, SIGKILL) to reset DMA frame queue (Reason: %s)",
-                    DFR_SERVER_PROCESS, count, reason);
+// Read HID idle time (seconds since last keyboard/trackpad/mouse input) via IOHIDSystem.
+static double get_hid_idle_seconds(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOHIDSystem"));
+    if (!svc) return 0.0;
+    CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("HIDIdleTime"), kCFAllocatorDefault, 0);
+    IOObjectRelease(svc);
+    if (!prop) return 0.0;
+    int64_t ns = 0;
+    if (CFGetTypeID(prop) == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)prop, kCFNumberSInt64Type, &ns);
+    } else if (CFGetTypeID(prop) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)prop) >= (CFIndex)sizeof(int64_t)) {
+        memcpy(&ns, CFDataGetBytePtr((CFDataRef)prop), sizeof(int64_t));
     }
+    CFRelease(prop);
+    return (double)ns / 1000000000.0;
 }
 
-// Setup periodic watchdog timer to recycle TouchBarServer every 30 minutes
+// Terminate existing TouchBarServer PID(s) cleanly (SIGTERM first, then SIGKILL ONLY
+// on those exact old PIDs if still alive so we never kill the newly respawned instance).
+static void recycle_touchbar_server(const char *reason) {
+    int bytes_needed = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (bytes_needed <= 0) return;
+
+    int cap = (bytes_needed / (int)sizeof(pid_t)) + 64;
+    pid_t *pids = (pid_t *)malloc((size_t)cap * sizeof(pid_t));
+    if (!pids) return;
+
+    int bytes_read = proc_listpids(PROC_ALL_PIDS, 0, pids, cap * (int)sizeof(pid_t));
+    int actual = (bytes_read > 0) ? (bytes_read / (int)sizeof(pid_t)) : 0;
+
+    pid_t old_pids[16];
+    int old_count = 0;
+
+    for (int i = 0; i < actual && old_count < 16; i++) {
+        pid_t pid = pids[i];
+        if (pid <= 1 || pid == getpid()) continue;
+        char name[PROC_PIDPATHINFO_MAXSIZE] = {0};
+        bool matched = (proc_name(pid, name, sizeof(name)) > 0 && strcmp(name, DFR_SERVER_PROCESS) == 0);
+        if (!matched) {
+            char path[PROC_PIDPATHINFO_MAXSIZE] = {0};
+            if (proc_pidpath(pid, path, sizeof(path)) > 0) {
+                char *slash = strrchr(path, '/');
+                if (slash && strcmp(slash + 1, DFR_SERVER_PROCESS) == 0) matched = true;
+            }
+        }
+        if (matched) old_pids[old_count++] = pid;
+    }
+    free(pids);
+
+    if (old_count == 0) return;
+
+    int term_ok = 0;
+    for (int i = 0; i < old_count; i++) {
+        if (kill(old_pids[i], SIGTERM) == 0) term_ok++;
+    }
+
+    int kill_fallback = 0;
+    if (term_ok > 0) {
+        usleep(150000); // 150ms for clean exit
+        for (int i = 0; i < old_count; i++) {
+            if (kill(old_pids[i], 0) == 0) {
+                if (kill(old_pids[i], SIGKILL) == 0) kill_fallback++;
+            }
+        }
+    }
+
+    g_last_recycle_time = time(NULL);
+    log_message("Recycled %s (SIGTERM: %d, SIGKILL fallback: %d) to reset DMA frame queue (Reason: %s)",
+                DFR_SERVER_PROCESS, term_ok, kill_fallback, reason);
+}
+
+// Check every 60s; recycle only after >= 60 min AND user idle >= 30s (or >= 4h hard cap),
+// so active video/gaming/typing is never interrupted by a WindowServer HMD reconnect.
 static void setup_watchdog_timer(dispatch_queue_t queue) {
+    g_last_recycle_time = time(NULL);
     static dispatch_source_t timer_src;
     timer_src = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
-    // Every 30 minutes (1800 seconds), with 10s leeway for power efficiency
-    dispatch_source_set_timer(timer_src, dispatch_time(DISPATCH_TIME_NOW, 1800LL * NSEC_PER_SEC), 1800ULL * NSEC_PER_SEC, 10ULL * NSEC_PER_SEC);
+    dispatch_source_set_timer(timer_src, dispatch_time(DISPATCH_TIME_NOW, 60LL * NSEC_PER_SEC), 60ULL * NSEC_PER_SEC, 5ULL * NSEC_PER_SEC);
     dispatch_source_set_event_handler(timer_src, ^{
-        recycle_touchbar_server("Periodic watchdog (prevent DMA reference accumulation)");
+        time_t elapsed = time(NULL) - g_last_recycle_time;
+        if (elapsed < 3600) return;
+        double idle = get_hid_idle_seconds();
+        if (idle >= 30.0 || elapsed >= 14400) {
+            recycle_touchbar_server(idle >= 30.0
+                ? "Periodic idle watchdog (60m+ elapsed, user idle)"
+                : "Periodic watchdog (4h hard cap)");
+        }
     });
     dispatch_resume(timer_src);
-    log_message("Initialized periodic DMA watchdog timer (30-minute interval).");
+    log_message("Initialized idle-aware DMA watchdog (60m+ & idle >= 30s, 4h cap).");
 }
 
 // Freeze ControlStrip to stop UI controls (brightness, volume, mute, siri)

@@ -25,7 +25,7 @@ On MacBook Pros where the Touch Bar display is dead (black) but the digitizer is
 
 1. **Freezes `ControlStrip` (`SIGSTOP`)** whenever the screen locks or sleeps. Phantom touches do nothing.
 2. **Thaws `ControlStrip` (`SIGCONT`)** on unlock. Touch controls return immediately.
-3. **Recycles `TouchBarServer` (`SIGKILL`)** on lock, wake, and every 30 minutes. `launchd` respawns it in <50ms with a clean queue, resetting leaked DMA references before they can trigger a panic.
+3. **Recycles `TouchBarServer` cleanly (`SIGTERM` + targeted `SIGKILL` fallback)** on lock, wake, and via an idle-aware watchdog (after 60 minutes once the user has been idle ≥30s, with a 4-hour hard cap) so active work is never interrupted. `launchd` respawns it in <50ms with a clean queue, resetting leaked DMA references before they can trigger a panic.
 
 ---
 
